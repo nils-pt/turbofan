@@ -4,7 +4,7 @@
 
 Predicting the remaining useful life (RUL) of turbofan engines from sensor data, with the focus on a clean process: a written hypothesis before every run, one change per run, engine-wise cross-validation, and a test set that was opened exactly once.
 
-> **Kurzfassung (Deutsch):** Vorhersage der Restlebensdauer (RUL) von Flugzeugtriebwerken auf dem NASA-Datensatz C-MAPSS FD001. Im Fokus steht das Vorgehen: vor jedem Lauf eine Hypothese mit Zahl, eine Änderung pro Lauf, Kreuzvalidierung nach Triebwerk und ein Testset, das genau einmal ausgewertet wurde. Das finale Modell (LightGBM mit Standardparametern, 98 Features aus gleitenden Mittelwerten und Steigungen) erreicht im Test einen RMSE von 13,00 Zyklen, in der Kreuzvalidierung 13,24. Widerlegte Hypothesen sind mit Mechanismus dokumentiert, z. B. die Normalisierung je Triebwerk und der Nutzen des Tunings. 60 % der Testvorhersagen sind zu spät (höchstens 30 Zyklen), deshalb ist der nächste Schritt eine Entscheidungsebene mit Unsicherheit und Wartungskosten.
+> **Kurzfassung (Deutsch):** Vorhersage der Restlebensdauer (RUL) von Flugzeugtriebwerken auf dem NASA-Datensatz C-MAPSS FD001. Im Fokus steht das Vorgehen: vor jedem Lauf eine Hypothese mit Zahl, eine Änderung pro Lauf, Kreuzvalidierung nach Triebwerk und ein Testset, das genau einmal ausgewertet wurde. Das finale Modell (LightGBM mit Standardparametern, 98 Features aus gleitenden Mittelwerten und Steigungen) erreicht im Test einen RMSE von 13,00 Zyklen, in der Kreuzvalidierung 13,24. Widerlegte Hypothesen sind mit Mechanismus dokumentiert, z. B. die Normalisierung je Triebwerk und der Nutzen des Tunings. 60 % der Testvorhersagen sind zu spät (höchstens 30 Zyklen). Eine Entscheidungsebene mit Quantilsregression und Kostensimulation zeigt: Eine Wartung, sobald q10 ≤ 5 Zyklen, verhindert auf den 100 Trainingstriebwerken (Out-of-Fold) jeden Ausfall und erreicht 89,7 % von maximal 90,0 % möglicher Kostenersparnis gegenüber dem Betrieb bis zum Ausfall.
 
 ## Key results
 
@@ -15,7 +15,8 @@ Predicting the remaining useful life (RUL) of turbofan engines from sensor data,
 | **Test RMSE** (100 engines, last cycle, uncapped) | **13.00 cycles** (capped at 125: 11.79) |
 | Test NASA score (mean / sum) | 2.48 / 248.2 |
 | Late predictions on test | 60 %, at most 30 cycles late |
-| Quality checks | 5 `pytest` tests incl. leakage checks, run on every push |
+| Maintenance rule (out-of-fold, failure = 10× maintenance) | maintain when q10 ≤ 5 cycles: 0 failures, 89.7 % cost saving vs. run-to-failure (max. 90.0 %) |
+| Quality checks | 7 `pytest` tests incl. leakage checks, run on every push |
 
 The notebooks are commented in German. This README summarises them in English.
 
@@ -31,7 +32,7 @@ $$s = \begin{cases} e^{-d/13} - 1 & d < 0 \text{ (early)} \\ e^{d/10} - 1 & d \g
 
 30 cycles late costs 19.1, 30 cycles early costs 9.1.
 
-**"Better" depends on the metric.** On the single-row baseline (step a in section 3), XGBoost has about 11 % lower RMSE than linear regression (19.23 vs. 21.56), but about twice the NASA score (18.77 vs. 9.51). Both models are almost unbiased on average. The difference comes from outliers: XGBoost's largest late error per fold is about 24 cycles larger (77.0 vs. 53.1). This is why I use RMSE as a hurdle and the NASA score to decide between candidates (section 2), and why the roadmap includes a decision layer (section 11).
+**"Better" depends on the metric.** On the single-row baseline (step a in section 3), XGBoost has about 11 % lower RMSE than linear regression (19.23 vs. 21.56), but about twice the NASA score (18.77 vs. 9.51). Both models are almost unbiased on average. The difference comes from outliers: XGBoost's largest late error per fold is about 24 cycles larger (77.0 vs. 53.1). This is why I use RMSE as a hurdle and the NASA score to decide between candidates (section 2), and why the project ends with a decision layer (section 8).
 
 Details: [`03_validation.ipynb`](notebooks/03_validation.ipynb)
 
@@ -80,7 +81,7 @@ Out-of-fold predictions with the same 10 splits: every row is predicted by a mod
 - **Mechanism:** the label falls linearly from 125, but the sensors stay flat for a long time and only bend late. At a true RUL of 50–70, an engine still looks rather healthy, so the model overestimates.
 - Linear regression shows an arc (early → late → early) and extrapolates below zero near failure (−10.8 at RUL 0). XGBoost stays within the label range.
 - **Where does the gain from b → c come from?** MSE decomposition per bin. Bin 120 (RUL 120–125) holds 8,631 rows, every other bin 1,000, so a plot that weights all bins equally is misleading. For linear regression, 53.7 % of the MSE gain comes from bin 120 (healthy engines, harmless direction). For XGBoost only 29.9 % come from bin 120, but **60.9 % from the maintenance-critical middle (RUL 20–80)**, e.g. RUL 50: +11.0 → +7.8.
-- **Consequences:** test other cap values (115/125/135), and base the maintenance threshold on a lower quantile instead of the point estimate (roadmap).
+- **Consequences:** test other cap values (115/125/135), and base the maintenance threshold on a lower quantile instead of the point estimate (section 8).
 
 ![Out-of-fold error by true RUL, linear regression vs. XGBoost (feature set b)](reports/figures/oof_error_comparison.png)
 
@@ -153,21 +154,56 @@ LightGBM with default parameters (`n_jobs=1, random_state=42, verbose=-1`) on fe
 - **The 11 engines above 125** are on average only about 10 cycles above the cap (mean true RUL 134.7). That is less than the typical error of about 13, so they lower the RMSE rather than raise it. This was a reasoning error in my hypothesis.
 - **Does the plateau share explain the low test RMSE? No** (follow-up check, hypothesis written beforehand). Plateau rows are easier in the CV (out-of-fold RMSE 10.81 vs. 14.77 for the rest, ratio 0.73, 9/10 folds). Reweighted to the test mix, √(p · MSE_plateau + (1 − p) · MSE_rest) with p = 0.11, the expected test RMSE would be **14.39**, but the actual value is 13.00. An opposing effect is still open. Candidates: noise (with 100 values, the standard error of the RMSE is about 0.9–1.0, so the gap is about 1.4–1.5 standard errors) and the RUL distribution of the non-plateau engines.
 - **Interpretation:** the test is not worse than the CV, not even after reweighting. There is no sign that the model choice overfitted the CV folds.
-- **60 % late, at most 30 cycles** is the safety-relevant side and the motivation for the decision layer (section 11).
+- **60 % late, at most 30 cycles** is the safety-relevant side and the motivation for the decision layer (section 8).
 
-## 8. Leakage checks and tests
+## 8. Decision layer: uncertainty and maintenance threshold
+
+A point estimate is not enough for a maintenance decision. This last step asks two questions: how reliable are prediction intervals on unseen engines, and which maintenance rule minimises cost? Details: [`07_decision.ipynb`](notebooks/07_decision.ipynb)
+
+**Part 1 – Prediction intervals.** Three LightGBM quantile models (α = 0.1 / 0.5 / 0.9, otherwise default parameters), out-of-fold on the same 10 splits. Evaluated on the 12,500 non-plateau rows (true RUL < 125), because on the plateau q90 sits at the cap by construction. Sanity check: q50 reaches a CV RMSE of 13.37 (point model 13.24).
+
+| Check | Hypothesis (before the run) | Result |
+|---|---|---|
+| Coverage q10–q90 (nominal 80 %) | 38–58 %, ≥ 8/10 folds below 70 % | **72.9 %** (folds 63.8–80.4 %, 3/10 below 70 %) → rejected |
+| Mean width q90 − q10 | 25–34 cycles, ≥ 8/10 folds in band | **59.0 cycles** (folds 42.2–73.3, 0/10 in band) → rejected |
+| Quantile crossing (q10 > q50 or q50 > q90) | 1–5 %, ≥ 50 % of them at RUL ≤ 5 | **10.4 %**, only 8.7 % at RUL ≤ 5 → rejected |
+
+- **Coverage:** I expected the quantile models to overfit like the point model (validation RMSE about 2× train RMSE), which would shrink the 80 % interval to about 48 %. They overfit much less: the train–validation ratio of q50 is 1.39 vs. 2.00 for the L2 model (lower in 10/10 folds). This explains a large part of the gap (rule of thumb → about 65 % coverage), but not all of it. This follow-up was derived before the run but committed after it, so it is not a clean pre-registered test.
+- **The intervals are strongly asymmetric:** on average q50 − q10 ≈ 12.9 cycles, but q90 − q50 ≈ 46.1. The capped labels pull q90 towards 125. The missing coverage therefore sits almost entirely on the lower side: 25.5 % of the true values lie below q10 (nominal 10 %), only 1.6 % above q90. q10 is too optimistic, and that is the critical side for maintenance.
+- **Crossing:** 71 % of the crossings are q10 > q50. They are not concentrated at the label boundary but spread over the whole narrow lower side, where two separately trained, noisy models easily swap order.
+
+**Part 2 – Maintenance threshold.** Rule: take the engine out of service in the first cycle where q10 ≤ s. Triggered with true RUL ≥ 1 → maintenance (cost 1). Triggered at RUL 0 or never → failure (cost k). Objective: cost per operating cycle = (maintenances + k · failures) / used cycles, simulated on the out-of-fold q10 of all 100 training engines. True lifetimes come from the raw cycle counts, not from the capped label. Sanity checks as `assert`: never maintaining costs 100 · k / 20,631, maintaining in cycle 1 costs exactly 1.
+
+**Hypothesis:** for k = 10, the optimal threshold s* lies between 20 and 40 cycles with at most 1 failure, because q10 is too optimistic in 25.5 % of the rows → **rejected.**
+
+| k (failure cost) | s* | Failures | Saving vs. run-to-failure | Perfect information |
+|---|---|---|---|---|
+| 5 | 5 | 0 | 79.3 % | 79.9 % |
+| **10** | **5** | **0** | **89.7 %** | **90.0 %** |
+| 20 | 5 | 0 | 94.8 % | 95.0 % |
+
+*Perfect information = every engine maintained exactly at RUL 1. k = 5 and 20 are exploratory.*
+
+- **Mechanism:** from s = 5 on, no engine fails. Below that, failures rise quickly (s = 4: 2, s = 3: 4, s = 0: 84). The optimum is therefore the smallest threshold without a failure, independent of k as long as a failure costs more than the few cycles a lower threshold saves. My hypothesis derived the threshold from the overall miscalibration of q10, but the decision only depends on q10 in the last cycles before failure. Suspected, not checked: the rows below q10 lie mostly in the middle RUL range, where q10 is far above any sensible threshold anyway, while the model is accurate close to failure (section 4).
+- **The optimum sits on an edge:** one engine with a slightly more optimistic q10 would already fail. For new engines, a somewhat higher threshold is more robust: s = 10 costs 3.2 % more per cycle and leaves 5 cycles of reserve.
+- **Limitation:** s* is chosen and evaluated on the same 100 training engines (out-of-fold predictions, but an in-sample choice of the threshold). The test engines are cut off before failure and cannot be simulated, so there is no independent check. The cost model is simplified (no downtime, no consequential costs).
+
+![Cost per operating cycle vs. maintenance threshold](reports/figures/kostenkurve_schwelle.png)
+
+## 9. Leakage checks and tests
 
 - **No leakage between engines:** GroupKFold by engine, and every feature only uses past cycles of the same engine. Check question: does a training feature change if the validation engines are deleted? No.
 - **Surprisingly good result → check for leakage first:** after the slope step, I checked the sorting per engine and recomputed engine 1, cycle 100 by hand.
-- **`pytest`** (5 tests on small hand-built DataFrames, no raw data needed, each with a negative control that has to fail at the expected `assert`):
+- **`pytest`** (7 tests on small hand-built DataFrames, no raw data needed, each with a negative control that has to fail at the expected `assert`):
   - `add_rul`: last cycle = 0, cap applied to the whole column, input left unchanged ([`tests/test_data.py`](tests/test_data.py))
   - **Rolling features use no future data:** changing cycle 6 leaves cycles 1–5 unchanged. Negative control `center=True` fails ([`tests/test_rolling.py`](tests/test_rolling.py))
   - **Window of exactly 5 values, reset at the engine boundary.** Negative controls: window `w + 1` and missing `groupby` both fail
+  - **Slope feature:** exact values on linear inputs (+2 / −3 per cycle), placeholder 0 until the window is full, also after the engine boundary, no future data. Negative controls: wrong expected value, missing `groupby`, `center=True` ([`tests/test_slope.py`](tests/test_slope.py))
 - `src/features.py` produces exactly the notebook features (`assert_frame_equal` without tolerance), so train and test use the same code.
 - `src/train.py` reproduces the test table from `06` (`np.allclose`). Negative control: `cap=120` fails.
 - **CI:** on every push, GitHub Actions installs the pinned `requirements.txt` on a fresh Ubuntu machine with Python 3.12 and runs `pytest` (badge at the top). Negative control: a branch with a wrong expected value turned red.
 
-## 9. How to run
+## 10. How to run
 
 ```bash
 # Python 3.12.9
@@ -177,12 +213,12 @@ brew install libomp
 ```
 
 1. Download the C-MAPSS data ([NASA Open Data Portal](https://data.nasa.gov/dataset/cmapss-jet-engine-simulated-data)) and put `train_FD001.txt`, `test_FD001.txt` and `RUL_FD001.txt` into `data/raw/` (not part of the repo).
-2. Run the notebooks in order `01` → `06`. `04` writes `data/processed/fd001_basis_c.pkl`, which `05` and `06` load. `05` loads the saved searches from `data/processed/`. **On a fresh clone they do not exist yet, so set `RUN_SEARCH = True` for the first run.**
+2. Run the notebooks in order `01` → `07`. `04` writes `data/processed/fd001_basis_c.pkl`, which `05`, `06` and `07` load. `05` loads the saved searches from `data/processed/`. **On a fresh clone they do not exist yet, so set `RUN_SEARCH = True` for the first run.**
 3. From the repository root:
 
 ```bash
 python -m src.train    # final model + test evaluation, checked against the table from 06
-python -m pytest       # 5 tests, no raw data needed
+python -m pytest       # 7 tests, no raw data needed
 ```
 
 The notebooks were run in VS Code (ipykernel). For Jupyter in the browser, install `jupyter` in addition.
@@ -196,12 +232,12 @@ src/
   validation.py   run_cv(), oof_vorhersagen()
   metrics.py      nasa_score()
   train.py        final model, test evaluation, checks against 06
-tests/            pytest (add_rul, rolling features)
-notebooks/        01_eda → 06_final_model
+tests/            pytest (add_rul, rolling and slope features)
+notebooks/        01_eda → 07_decision
 reports/          figures and result tables
 ```
 
-## 10. What would differ in practice
+## 11. What would differ in practice
 
 
 - Labels. In this project, every training engine runs to failure, so the true RUL is known for every cycle. → In a real fleet, 
@@ -215,7 +251,7 @@ reports/          figures and result tables
 - Operating conditions. FD001 has a single operating condition. → Real machines change load and environment, which shifts sensor  
   levels without any wear (FD002–FD004 cover this, see roadmap).
 
-## 11. Limitations and roadmap
+## 12. Limitations and roadmap
 
 **Limitations**
 - The test set has only 100 values (standard error of the RMSE about 0.9–1.0).
@@ -224,10 +260,10 @@ reports/          figures and result tables
 - The LightGBM mechanism (learning rate vs. other defaults) is not isolated.
 - The opposing effect behind the low test RMSE is not explained yet.
 - Only FD001: one operating condition.
+- The maintenance threshold is chosen on the same 100 training engines it is evaluated on. The truncated test engines cannot be simulated.
 
 **Next steps**
 - Cap sensitivity: 115 / 125 / 135
-- `07_decision`: prediction quantiles instead of a point estimate, simulation of maintenance costs for early vs. late
 - Bootstrap confidence interval for the test RMSE, reweighting by RUL range
-- `pytest` for the slope feature, follow-up SHAP checks (placeholder 0 as an age marker, interaction with `s11_mean5`)
+- Follow-up SHAP checks (placeholder 0 as an age marker, interaction with `s11_mean5`)
 - v2: FD002–FD004 (several operating conditions and fault modes), deep learning
